@@ -97,3 +97,31 @@ test('an action passed without a pin is refused', () => {
     synthesize({ sources: ['cicd/main.ts'], synthCommand: 'yarn synth', actions: { checkout: checkoutV7 } }),
   ).toThrow('DependabotActionPinSync: actions.checkout must be pinned to a commit with .pinned(sha, version)');
 });
+
+test('github-token pushes with the workflow token and mints no app token', () => {
+  const yaml = synthesize({
+    sources: ['cicd/main.ts'],
+    synthCommand: 'bun run synth:workflows',
+    pushToken: 'github-token',
+  });
+  expect(yaml).toMatchSnapshot();
+  expect(yaml).toContain('GH_TOKEN: ${{ github.token }}');
+  expect(yaml).not.toContain('create-github-app-token');
+  expect(yaml).not.toContain('secrets.');
+  expect(yaml.match(/contents: write/g)).toHaveLength(1);
+});
+
+test('github-token refuses each setting that only the app uses', () => {
+  const createGithubAppToken = createGithubAppTokenV3.pinned('2222222222222222222222222222222222222222', 'v3.4.0');
+  const appSettings = {
+    appIdSecret: { appIdSecret: 'BOT_APP_ID' },
+    appPrivateKeySecret: { appPrivateKeySecret: 'BOT_APP_PEM' },
+    repositories: { repositories: ['nest'] },
+    'actions.createGithubAppToken': { actions: { createGithubAppToken } },
+  };
+  for (const [name, setting] of Object.entries(appSettings)) {
+    expect(() =>
+      synthesize({ sources: ['cicd/main.ts'], synthCommand: 'yarn synth', pushToken: 'github-token', ...setting }),
+    ).toThrow(`DependabotActionPinSync: ${name} has no effect with pushToken 'github-token'`);
+  }
+});

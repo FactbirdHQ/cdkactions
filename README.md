@@ -208,17 +208,23 @@ Pass every action in `actions` that the repository also pins elsewhere, and idea
 | `setupSteps` | `[]` | Installs what the CLI and the synth need |
 | `cliCommand` | `npx --no cdkactions` | Needs `@factbird/cdkactions-cli` installed by `setupSteps` |
 | `workflowsDir` | `.github/workflows` | |
-| `appIdSecret`, `appPrivateKeySecret` | `APP_ID`, `APP_PEM` | The GitHub App that pushes the source change |
-| `repositories` | the current repository | Repositories the app token covers |
+| `pushToken` | `github-app` | The token that pushes the source change, `github-app` or `github-token` |
+| `appIdSecret`, `appPrivateKeySecret` | `APP_ID`, `APP_PEM` | The secrets of the GitHub App. Refused with `github-token` |
+| `repositories` | the current repository | Repositories the app token covers. Refused with `github-token` |
 | `runsOn` | `ubuntu-latest` | |
 | `actions` | the library's pins | `checkout`, `createGithubAppToken`, `uploadArtifact` and `downloadArtifact`, each pinned with `.pinned()` |
 
 The workflow has two jobs, and both run only when Dependabot opened the pull request, triggered the run, and pushed the head to this repository:
 
 - `regenerate` checks out the head commit without persisted credentials, with a read-only token and no secrets, runs the setup steps, `sync-action-pins`, `verify-action-pins` and the synth, fails unless the synthesized workflows match Dependabot's byte for byte, and uploads the changed source files.
-- `push` checks nothing out and runs none of the pull request's code. It mints the app token, checks each file against `sources`, and writes it to the head branch through the contents API, failing if the branch moved past the commit `regenerate` read.
+- `push` checks nothing out and runs none of the pull request's code. It takes the token that `pushToken` selects, checks each file against `sources`, and writes it to the head branch through the contents API, failing if the branch moved past the commit `regenerate` read.
 
-Dependabot reads the app secrets from the repository's or organization's Dependabot secrets. The app's commit runs CI again, and Dependabot stops rebasing a pull request someone else pushed to, so `@dependabot recreate` is how to rebuild one.
+`pushToken` selects who makes the commit:
+
+- `github-app` needs the app secrets as Dependabot secrets of the repository or the organization. The app's commit runs CI again.
+- `github-token` needs no secrets. The `push` job raises its own `GITHUB_TOKEN` to `contents: write`. GitHub starts no workflow run for the commit, so do not use it where a required check must report on the pull request's last commit. Leave `createGithubAppToken` out of `actions`.
+
+Dependabot stops rebasing a pull request someone else pushed to, so `@dependabot recreate` is how to rebuild one.
 
 ### Verifying pins against their tags
 

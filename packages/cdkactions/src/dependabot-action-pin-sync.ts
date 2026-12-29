@@ -2,8 +2,8 @@ import type { Construct } from 'constructs';
 import { dedent } from 'ts-dedent';
 
 import { checkoutV7, createGithubAppTokenV3, downloadArtifactV8, uploadArtifactV7 } from '#src/actions.ts';
-import { and, eq, expr, secrets } from '#src/expressions.ts';
-import { Job, type StepConfig } from '#src/job.ts';
+import { and, type Expression, eq, expr, secrets } from '#src/expressions.ts';
+import { Job, type JobProps, type StepConfig } from '#src/job.ts';
 import { RunnerLabel } from '#src/nominal.ts';
 import { Workflow } from '#src/workflow.ts';
 
@@ -26,8 +26,12 @@ const LIBRARY_ACTIONS: Required<DependabotActionPinSyncActions> = {
   downloadArtifact: downloadArtifactV8.pinned('9000827ccba6bdab643e8b6fd33ac0654aef8333', 'v8.0.2'),
 };
 
+/** The actions of the emitted steps. `createGithubAppToken` is present only when an app pushes. */
+type EmittedActions = Required<Omit<DependabotActionPinSyncActions, 'createGithubAppToken'>> &
+  Pick<DependabotActionPinSyncActions, 'createGithubAppToken'>;
+
 interface ResolvedActions {
-  readonly actions: Required<DependabotActionPinSyncActions>;
+  readonly actions: EmittedActions;
   /** `<action>@<sha>` for each step that runs at the library's pin. */
   readonly libraryPins: readonly string[];
 }
@@ -48,16 +52,18 @@ function pinnedOrLibrary<T extends { readonly uses: string; readonly pin?: unkno
   return given;
 }
 
-function resolveActions(given: DependabotActionPinSyncActions = {}): ResolvedActions {
+function resolveActions(pushToken: PinSyncPushToken, given: DependabotActionPinSyncActions = {}): ResolvedActions {
   const libraryPins: string[] = [];
   const actions = {
     checkout: pinnedOrLibrary('checkout', given.checkout, LIBRARY_ACTIONS.checkout, libraryPins),
-    createGithubAppToken: pinnedOrLibrary(
-      'createGithubAppToken',
-      given.createGithubAppToken,
-      LIBRARY_ACTIONS.createGithubAppToken,
-      libraryPins,
-    ),
+    ...(pushToken === 'github-app' && {
+      createGithubAppToken: pinnedOrLibrary(
+        'createGithubAppToken',
+        given.createGithubAppToken,
+        LIBRARY_ACTIONS.createGithubAppToken,
+        libraryPins,
+      ),
+    }),
     uploadArtifact: pinnedOrLibrary(
       'uploadArtifact',
       given.uploadArtifact,
@@ -82,6 +88,13 @@ const FROM_DEPENDABOT = and(
   eq(expr<string>('github.event.pull_request.head.repo.full_name'), expr<string>('github.repository')),
 );
 
+/**
+ * - `github-app`: a GitHub App token, whose commit runs CI.
+ * - `github-token`: the workflow's own `GITHUB_TOKEN`, which needs no secrets. GitHub starts no
+ *   workflow run for its commit, so a required check never reports on that commit.
+ */
+export type PinSyncPushToken = 'github-app' | 'github-token';
+
 export interface DependabotActionPinSyncProps {
   /** Files or globs, relative to the repository root, that pin actions for the generated workflows. */
   readonly sources: readonly string[];
@@ -93,6 +106,8 @@ export interface DependabotActionPinSyncProps {
   readonly setupSteps?: readonly StepConfig[];
   /** Defaults to `.github/workflows`. */
   readonly workflowsDir?: string;
+  /** Defaults to `github-app`. */
+  readonly pushToken?: PinSyncPushToken;
   /** The secret holding the GitHub App's client ID. Defaults to `APP_ID`. */
   readonly appIdSecret?: string;
   /** The secret holding the GitHub App's private key. Defaults to `APP_PEM`. */
@@ -102,6 +117,20 @@ export interface DependabotActionPinSyncProps {
   readonly runsOn?: RunnerLabel;
   /** The actions the workflow's own steps run. Defaults to the library's pins. */
   readonly actions?: DependabotActionPinSyncActions;
+}
+
+function rejectAppSettings(props: DependabotActionPinSyncProps): void {
+  const appSettings = {
+    appIdSecret: props.appIdSecret,
+    appPrivateKeySecret: props.appPrivateKeySecret,
+    repositories: props.repositories,
+    'actions.createGithubAppToken': props.actions?.createGithubAppToken,
+  };
+  for (const [name, value] of Object.entries(appSettings)) {
+    if (value !== undefined) {
+      throw new Error(`DependabotActionPinSync: ${name} has no effect with pushToken 'github-token'`);
+    }
+  }
 }
 
 function shellQuote(value: string): string {
@@ -136,14 +165,16 @@ export function globToRegExpSource(glob: string): string {
  *
  * `regenerate` runs the pull request's code (setup, the CLI and the synth) with a read-only token,
  * no secrets and no persisted credentials, and uploads only the rewritten source files. `push` runs
- * none of the pull request's code: it mints the app token and writes those files to the head branch
- * through the contents API, so the commit is signed and re-runs CI. Both run only when Dependabot
- * opened the pull request, triggered this run, and pushed the head to this repository, so a person's
- * push to a Dependabot branch never reaches the app token.
+ * none of the pull request's code: it takes the token `pushToken` selects and writes those files to
+ * the head branch through the contents API. Both run only when Dependabot opened the pull request,
+ * triggered this run, and pushed the head to this repository, so a person's push to a Dependabot
+ * branch never reaches the write token.
  */
 export class DependabotActionPinSync extends Workflow {
   public constructor(scope: Construct, id: string, props: DependabotActionPinSyncProps) {
     const workflowsDir = props.workflowsDir ?? '.github/workflows';
+    const pushToken = props.pushToken ?? 'github-app';
+    if (pushToken === 'github-token') rejectAppSettings(props);
     super(scope, id, {
       name: 'Carry Dependabot action bumps into the workflow source',
       on: {
@@ -156,7 +187,7 @@ export class DependabotActionPinSync extends Workflow {
     });
 
     const runsOn = props.runsOn ?? RunnerLabel.UBUNTU_LATEST;
-    const resolved = resolveActions(props.actions);
+    const resolved = resolveActions(pushToken, props.actions);
     const regenerate = addRegenerateJob(this, props, resolved, workflowsDir, runsOn);
     addPushJob(this, props, resolved.actions, regenerate, runsOn);
   }
@@ -238,14 +269,17 @@ function addRegenerateJob(
   });
 }
 
-function addPushJob(
-  workflow: Workflow,
-  props: DependabotActionPinSyncProps,
-  actions: Required<DependabotActionPinSyncActions>,
-  regenerate: Job,
-  runsOn: RunnerLabel,
-): void {
-  const token = actions.createGithubAppToken({
+interface PushCredentials {
+  readonly permissions: JobProps['permissions'];
+  readonly steps: readonly StepConfig[];
+  readonly token: Expression<string>;
+}
+
+function pushCredentials(props: DependabotActionPinSyncProps, actions: EmittedActions): PushCredentials {
+  if (actions.createGithubAppToken === undefined) {
+    return { permissions: { contents: 'write' }, steps: [], token: expr<string>('github.token') };
+  }
+  const appToken = actions.createGithubAppToken({
     id: 'app-token',
     with: {
       clientId: secrets[props.appIdSecret ?? 'APP_ID'],
@@ -254,14 +288,25 @@ function addPushJob(
       ...(props.repositories !== undefined && { repositories: props.repositories.join(',') }),
     },
   });
+  return { permissions: {}, steps: [appToken], token: appToken.outputs.token };
+}
+
+function addPushJob(
+  workflow: Workflow,
+  props: DependabotActionPinSyncProps,
+  actions: EmittedActions,
+  regenerate: Job,
+  runsOn: RunnerLabel,
+): void {
+  const credentials = pushCredentials(props, actions);
 
   new Job(workflow, 'push', {
     runsOn,
     needs: regenerate.id,
     if: and(FROM_DEPENDABOT, eq(expr<string>('needs.regenerate.outputs.changed'), 'true')),
-    permissions: {},
+    permissions: credentials.permissions,
     steps: [
-      token,
+      ...credentials.steps,
       actions.downloadArtifact({
         id: 'download',
         with: {
@@ -272,7 +317,7 @@ function addPushJob(
       {
         name: 'Write the source files to the pull request branch',
         env: {
-          GH_TOKEN: token.outputs.token,
+          GH_TOKEN: credentials.token,
           REPOSITORY: expr<string>('github.repository'),
           HEAD_REF: expr<string>('github.event.pull_request.head.ref'),
           HEAD_SHA: expr<string>('github.event.pull_request.head.sha'),
